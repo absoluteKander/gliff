@@ -697,6 +697,11 @@ where
     // geometry-only StreamConfig may have moved `view` on since.
     let mut last_gpu_geometry: Option<Geometry> = None;
     let mut last_heard = tokio::time::Instant::now();
+    // Between messages the liveness tick below notices a silent host; within
+    // one (a frame's payload, a cursor shape, a clipboard chunk) the reads
+    // themselves must give up, or a host that stops mid-frame freezes the
+    // picture with the keyboard still captured.
+    reader.set_idle_limit(Some(HOST_SILENCE_LIMIT));
     let mut liveness =
         tokio::time::interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
     liveness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
