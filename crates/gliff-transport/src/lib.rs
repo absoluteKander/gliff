@@ -20,7 +20,9 @@ use gliff_proto::frame::{HEADER_LEN, MAX_FRAME_BODY, MAX_FRAME_PAYLOAD};
 use minicbor::decode::Decoder;
 use minicbor::{Decode, Encode};
 use std::io::IoSlice;
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::time::Instant;
 
 pub use ssh::{spawn_ssh, SshTarget};
 
@@ -65,7 +67,9 @@ pub struct Framed<S> {
     /// or payload the caller left unread.
     skip_left: u64,
     /// The longest a read may wait for the next bytes, if set.
-    idle_limit: Option<std::time::Duration>,
+    idle_limit: Option<Duration>,
+    // Keep the same deadline when a select arm cancels and resumes a read.
+    idle_deadline: Option<Instant>,
 }
 
 impl<S> Framed<S> {
@@ -77,6 +81,7 @@ impl<S> Framed<S> {
             payload_left: 0,
             skip_left: 0,
             idle_limit: None,
+            idle_deadline: None,
         }
     }
 
@@ -84,8 +89,9 @@ impl<S> Framed<S> {
     /// (`Error::Idle`). It restarts whenever bytes arrive, so a large payload
     /// over a slow link is fine, while a peer that stops partway through one
     /// is caught rather than waited on until TCP gives up.
-    pub fn set_idle_limit(&mut self, limit: Option<std::time::Duration>) {
+    pub fn set_idle_limit(&mut self, limit: Option<Duration>) {
         self.idle_limit = limit;
+        self.idle_deadline = None;
     }
 
     pub fn into_inner(self) -> S {
@@ -220,13 +226,15 @@ impl<S: AsyncRead + Unpin> Framed<S> {
     /// Read whatever has arrived into the buffer, within the idle limit.
     async fn fill(&mut self) -> Result<usize> {
         let read = self.stream.read_buf(&mut self.read_buf);
-        match self.idle_limit {
-            None => Ok(read.await?),
-            Some(limit) => match tokio::time::timeout(limit, read).await {
-                Ok(n) => Ok(n?),
-                Err(_) => Err(Error::Idle(limit.as_secs())),
-            },
-        }
+        let Some(limit) = self.idle_limit else {
+            return Ok(read.await?);
+        };
+        let deadline = *self
+            .idle_deadline
+            .get_or_insert_with(|| Instant::now() + limit);
+        let result = tokio::time::timeout_at(deadline, read).await;
+        self.idle_deadline = None;
+        Ok(result.map_err(|_| Error::Idle(limit.as_secs()))??)
     }
 }
 
@@ -561,6 +569,23 @@ mod tests {
         assert!(matches!(err, Error::Idle(15)), "{err}");
         assert_eq!(started.elapsed().as_secs(), 15);
         drop(a);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_read_keeps_its_idle_deadline() {
+        let (_peer, stream) = tokio::io::duplex(64);
+        let mut reader = Framed::new(stream);
+        reader.set_idle_limit(Some(Duration::from_secs(15)));
+        for _ in 0..3 {
+            assert!(
+                tokio::time::timeout(Duration::from_secs(4), reader.read_msg::<ClientMsg>())
+                    .await
+                    .is_err()
+            );
+        }
+        let read =
+            tokio::time::timeout(Duration::from_secs(4), reader.read_msg::<ClientMsg>()).await;
+        assert!(matches!(read, Ok(Err(Error::Idle(15)))));
     }
 
     #[tokio::test(start_paused = true)]

@@ -91,17 +91,7 @@ Every crate with `unsafe` documents the safety requirements at each block.
   disconnected until it is clicked. Clients that predate code 257 reconnect
   as they would after any other error.
 
-- **A silent peer counts as gone.** A peer that sleeps (a closed laptop lid)
-  or loses its network leaves the TCP connection open, and TCP alone takes
-  minutes to fail it. Each end sends a `Ping` every 5 s mid-session, which
-  every release answers with a `Pong`, and gives up after 15 s with nothing
-  at all from the other end. The server then tears the session down in
-  order, without an `ERROR_ENDED_BY_HOST` notice, so a client that wakes
-  reconnects. The client treats the silence as a dropped link: it shows the
-  reconnect status, drops the frozen picture and releases the keyboard. A
-  server that held a capture for a sleeping client could otherwise take
-  Hyprland down with it; see the cursor capture notes in
-  `docs/hardware-quirks.md`.
+- **A silent peer counts as gone.** A peer that sleeps or loses its network can leave its TCP connection open for minutes. Each end sends a `Ping` every 5 s mid-session using the protocol's existing `Ping` and `Pong` messages. A read ends the session after 15 s without new bytes, including while a payload is arriving. The server tears down capture without an `ERROR_ENDED_BY_HOST` notice so a client that wakes can reconnect. The client drops the frozen picture, releases the keyboard and shows its reconnect status. See the cursor capture notes in `docs/hardware-quirks.md` for the compositor failure that can occur while a sleeping client still holds a capture.
 
 - **Why not UDP.** Measured on 2026-09-14 between two Wi-Fi machines over
   Tailscale's direct path (MTU 1280, 330-380 Mbit/s of SSH throughput, RTT

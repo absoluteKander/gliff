@@ -49,20 +49,13 @@ const MAX_CURSOR: u32 = 1024;
 /// How long a failed write waits for a notice the server sent before it
 /// closed; by then the notice has already arrived, so this is generous.
 const LAST_NOTICE_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
-/// How often the client pings the host mid-session. Every server release
-/// answers a `ClientMsg::Ping` with a `Pong`, so a still screen still
-/// produces traffic.
+/// Keep a reply coming even on a still screen.
 const PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long the host may send nothing at all before the connection counts
 /// as lost. After the client wakes from sleep its old connection looks open
 /// but is dead, and TCP alone takes minutes to say so; meanwhile the window
 /// shows a frozen picture and keeps the keyboard. Three missed pings.
 const HOST_SILENCE_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
-
-/// Whether a host last heard from at `last_heard` counts as gone at `now`.
-fn host_gone(last_heard: tokio::time::Instant, now: tokio::time::Instant) -> bool {
-    now.saturating_duration_since(last_heard) > HOST_SILENCE_LIMIT
-}
 
 /// A decoded frame with the geometry it was configured under, so the UI
 /// never paints a frame with another configuration's view or scale (frames
@@ -599,7 +592,18 @@ where
     // loop (acks, keyframe requests) and the UI thread (input) feed `out_tx`.
     let (out_tx, mut out_rx) = unbounded_channel::<(ClientMsg, Bytes)>();
     let mut writes = tokio::task::spawn_local(async move {
-        while let Some((m, payload)) = out_rx.recv().await {
+        // Keep pinging while the reader is assembling a large frame.
+        let mut pings =
+            tokio::time::interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
+        pings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let (m, payload) = tokio::select! {
+                message = out_rx.recv() => match message {
+                    Some(message) => message,
+                    None => break,
+                },
+                _ = pings.tick() => (ClientMsg::Ping { t: now_ms() }, Bytes::new()),
+            };
             if payload.is_empty() {
                 writer.write_msg(&m).await?;
             } else {
@@ -696,31 +700,10 @@ where
     // Geometry of the picture the GPU decoder holds, for a redraw: a
     // geometry-only StreamConfig may have moved `view` on since.
     let mut last_gpu_geometry: Option<Geometry> = None;
-    let mut last_heard = tokio::time::Instant::now();
-    // Between messages the liveness tick below notices a silent host; within
-    // one (a frame's payload, a cursor shape, a clipboard chunk) the reads
-    // themselves must give up, or a host that stops mid-frame freezes the
-    // picture with the keyboard still captured.
     reader.set_idle_limit(Some(HOST_SILENCE_LIMIT));
-    let mut liveness =
-        tokio::time::interval_at(tokio::time::Instant::now() + PING_INTERVAL, PING_INTERVAL);
-    liveness.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let read = tokio::select! {
-            read = reader.read_msg::<ServerMsg>() => {
-                last_heard = tokio::time::Instant::now();
-                read
-            }
-            _ = liveness.tick() => {
-                if host_gone(last_heard, tokio::time::Instant::now()) {
-                    anyhow::bail!(
-                        "lost the connection: no reply from the host for {} s",
-                        last_heard.elapsed().as_secs()
-                    );
-                }
-                let _ = out_tx.send((ClientMsg::Ping { t: now_ms() }, Bytes::new()));
-                continue;
-            }
+            read = reader.read_msg::<ServerMsg>() => read,
             // Only the UI closing ends it here: the input task also drops its
             // sender when a write fails, which the writes arm reports.
             Ok(()) = &mut ui_gone, if !ui_gone.is_terminated() => return Ok(()),
@@ -1487,15 +1470,17 @@ mod session_tests {
         let ended = with_session_paused(Duration::from_secs(120), |mut server| async move {
             server.handshake(config((1920, 1080), (1920, 1080))).await;
             server.statuses_until(connected).await;
-            // A host that went away without closing: it reads, but never
-            // answers. The client must notice on its own.
-            server.expect(|m| matches!(m, ClientMsg::Ping { .. })).await;
-            loop {
-                let _ = server.rd.read_msg::<ClientMsg>().await;
-            }
+            // A host that went away without closing. The client must notice on its own.
+            std::future::pending::<()>().await;
         });
         let e = ended.expect_err("a silent host ends the session");
-        assert!(e.to_string().contains("lost the connection"), "{e}");
+        assert!(
+            matches!(
+                e.downcast_ref::<gliff_transport::Error>(),
+                Some(gliff_transport::Error::Idle(15))
+            ),
+            "{e}"
+        );
     }
 
     #[test]
@@ -1526,16 +1511,44 @@ mod session_tests {
     }
 
     #[test]
-    fn host_silence_counts_only_past_the_limit() {
-        let heard = tokio::time::Instant::now();
-        assert!(!host_gone(heard, heard + PING_INTERVAL));
-        assert!(!host_gone(heard, heard + HOST_SILENCE_LIMIT));
-        assert!(host_gone(
-            heard,
-            heard + HOST_SILENCE_LIMIT + Duration::from_millis(1)
-        ));
-        assert!(!host_gone(heard + PING_INTERVAL, heard));
-        assert!(HOST_SILENCE_LIMIT >= PING_INTERVAL * 3);
+    fn a_client_keeps_pinging_while_a_payload_arrives() {
+        use tokio::io::AsyncWriteExt;
+
+        with_session_paused(Duration::from_secs(30), |mut server| async move {
+            server.handshake(config((1920, 1080), (1920, 1080))).await;
+            server.statuses_until(connected).await;
+            let mut wire = Framed::new(Vec::new());
+            let cursor = ServerMsg::CursorShape {
+                id: 1,
+                width: 8,
+                height: 8,
+                hot_x: 0,
+                hot_y: 0,
+                argb_len: 256,
+            };
+            wire.write_msg_with_payloads(&cursor, &[&[1; 256]])
+                .await
+                .unwrap();
+            let wire = wire.into_inner();
+            let (first, rest) = wire.split_at(wire.len() - 128);
+            let mut wr = server.wr.into_inner();
+            wr.write_all(first).await.unwrap();
+            tokio::time::timeout(PING_INTERVAL * 2, async {
+                loop {
+                    if matches!(server.rd.read_msg().await.unwrap(), ClientMsg::Ping { .. }) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("the client should ping before the payload completes");
+            wr.write_all(rest).await.unwrap();
+            server.wr = Framed::new(wr);
+            server
+                .statuses_until(|s| matches!(s, Status::Cursor(_)))
+                .await;
+        })
+        .unwrap();
     }
 
     #[test]
